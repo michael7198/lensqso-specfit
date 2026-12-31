@@ -139,7 +139,6 @@ class MCMCSampler(Optimizer):
          Otherwise, create a new backup file with name `backup_filename` (any already existing file is overwritten!).
          
          Returns: 
-         *dist[ind_best]: the maximum log-likelihood value that was found during the exploration
          *kwargs_values_best: the dictionary of all parameter values (linear and non-linear, free and fixed) maximizing the likelihood.
          *flat_samples: MCMC chain (list of all samples)
          *dist: log-likelihood of samples in the chain
@@ -207,159 +206,100 @@ class MCMCSampler(Optimizer):
              dist_normed = (dist_averaged - np.nanmax(dist_averaged)) / (
                  np.nanmax(dist_averaged) - np.nanmin(dist_averaged, where = (np.isfinite(dist_averaged)), initial=-np.inf))
          ax.plot(dist_normed, label="logL", color="k", linewidth=2)
-        
-    def flux_posterior(self, feature, samples=None, n_samples=1000, n_burn_add=0, continuum_range=None):
-         '''Calculates a posterior probability distribution on the fluxes for a given feature, from model parameter samples.
-         
-         Inputs:
-         *feature: label of the emission feature (single line or doublet) used for flux calculation.
-         *samples: list of parameter samples. If None, uses the MCMC chain stored in the class (requires a run_mcmc beforehand).
-         *n_samples: number of random re-samples of the chain to estimate the posterior
-         *n_burn_add: number of samples to ignore at the start of the chain, to avoid re-sampling parts of the chain where the MCMC had not yet converged.
-         *continuum_range: wavelength range over which to integrate the continuum flux. If None, use the same range as the data for the first image
-         
-         Outputs:
-         * flux_array: array of integrated flux values for the chosen feature.
-         * list(flux_indices.keys()): list of labels for the fluxes
-         '''
-         if samples is None:
-             samples = self.samples_mcmc
-             
-         if not(feature in self.multi_spec.spec_dict[self.multi_spec.param_handler.ref_image].feature_dict):
-             raise CustomError('This feature is not in the model.')
-        
-         num_samples_tot = len(samples[:, 0])
-         subsample = n_burn_add + np.random.choice(a=num_samples_tot-n_burn_add, size=n_samples)
-
-         n_fluxes, flux_indices = len(self.multi_spec.spec_dict.keys()), {}
-         for i, image_name in enumerate(self.multi_spec.spec_dict):
-             flux_indices['f_'+image_name] = i
-              
-         #Array that will contain the fluxes for each sample
-         flux_array = np.zeros((n_samples, n_fluxes))         
-                 
-         for i in range(n_samples):
-
-             kwargs_values_mult_sample = {}
-             feature_fluxes_sample = {}
-            
-             #sample the non-linear parameters from the MCMC chain
-             array_nonlinear_free_params_sample = samples[subsample[i]]
-             
-             # convert from array to non-linear kwargs
-             kwargs_nonlinear_mult_sample = self.multi_spec.param_handler.array2kwargs_nonlinear(array_nonlinear_free_params_sample)
-             
-             for image_name in self.multi_spec.spec_dict:
-                 #get likelihood mask
-                 mask = self.kwargs_lik['mask_dict'][image_name] if image_name in self.kwargs_lik['mask_dict'] else np.ones_like(
-                     self.multi_spec.spec_dict[image_name].lambda_array) 
-                 
-                 #solve for linear parameters (get MLE + covariance estimate)
-                 lin_params_MLE, lin_params_cov = self.multi_spec.spec_dict[image_name].solve_linear_params(
-                     kwargs_nonlinear=kwargs_nonlinear_mult_sample[image_name],mask_array=mask)
-                
-                 #sample from conditional distribution (linear params knowing non-linear params)
-                 lin_params_sample = np.random.multivariate_normal(lin_params_MLE, lin_params_cov, size=1)[0]
-
-                 #add sampled linear values to dict of sampled non-linear values (for 1 image)
-                 kwargs_values_samples = self.multi_spec.spec_dict[image_name].lin_param_handler.add_linear_values_to_kwargs(lin_params_sample, 
-                                                                                                     kwargs_nonlinear_mult_sample[image_name])
-                 #add to dictionary with values for all images
-                 kwargs_values_mult_sample[image_name] = kwargs_values_samples
-
-             #calculate the integrated flux of the feature for that sample
-             flux_sample = self.multi_spec.get_fluxes_of_feature(kwargs_values_mult_sample, feature, continuum_range=None)
-             for image_name in flux_sample:
-                 index = flux_indices['f_'+image_name]
-                 flux_array[i][index] = flux_sample[image_name]
-         
-         return flux_array, list(flux_indices.keys())   
+         return fig, ax
 
     
     def flux_ratio_posterior(self, feature, ref_image='default', samples=None, n_samples=1000, n_burn_add=0, continuum_range=None):
-         '''Calculates a posterior probability distribution on the flux ratios for a given feature, from model parameter samples.
-         
-         Inputs:
-         *feature: label of the emission feature (single line or doublet) used for flux-ratio calculation.
-         *ref_image: return the flux ratios relative to this image (by default, the one given as input of the MultiSpectrum() instance).
-             If None, return all the possible flux ratios.
-         *samples: list of parameter samples. If None, uses the MCMC chain stored in the class (requires a run_mcmc beforehand).
-         *n_samples: number of random re-samples of the chain to estimate the posterior
-         *n_burn_add: number of samples to ignore at the start of the chain, to avoid re-sampling parts of the chain where the MCMC had not yet converged.
-         *continuum_range: wavelength range over which to integrate the continuum flux. If None, use the same range as the data for the first image
-         
-         Outputs:
-         * fluxratios_array: array of flux-ratio values for the chosen feature.
-         * list(fr_indices.keys()): list of labels for the flux ratios
-         '''
-         if samples is None:
-             samples = self.samples_mcmc
-         
-         if ref_image=='default':
-             ref_image = self.multi_spec.param_handler.ref_image
-             
-         if not(feature in self.multi_spec.spec_dict[self.multi_spec.param_handler.ref_image].feature_dict):
-             raise CustomError('This feature is not in the model.')
+        '''Calculates a posterior probability distribution on the flux ratios for a given feature, from model parameter samples.
         
-         num_samples_tot = len(samples[:, 0])
-         subsample = n_burn_add + np.random.choice(a=num_samples_tot-n_burn_add, size=n_samples)
+        Inputs:
+        *feature: label of the emission feature (single line or doublet) used for flux-ratio calculation.
+        -if a list of features, will calculate the ratio of each feature listed.
+        -if an element of that list is itself a list of features, will sum those features and calculate the ratio.
+        *ref_image: return the flux ratios relative to this image (by default, the one given as input of the MultiSpectrum() instance).
+            If None, return all the possible flux ratios.
+        *samples: list of parameter samples. If None, uses the MCMC chain stored in the class (requires a run_mcmc beforehand).
+        *n_samples: number of random re-samples of the chain to estimate the posterior
+        *n_burn_add: number of samples to ignore at the start of the chain, to avoid re-sampling parts of the chain where the MCMC had not yet converged.
+        *continuum_range: wavelength range over which to integrate the continuum flux. If None, use the same range as the data for the first image
+        
+        Outputs:
+        * fluxratios_array: array of flux-ratio values for the chosen feature.
+        * list(fr_indices.keys()): list of labels for the flux ratios
+        '''
+        if samples is None:
+            samples = self.samples_mcmc
+        
+        if ref_image=='default':
+            ref_image = self.multi_spec.param_handler.ref_image
 
-         fr_indices = {}
-         index = 0
-         if ref_image is not None:
-             assert (ref_image in self.multi_spec.spec_dict.keys())
-             for image_name in self.multi_spec.spec_dict: 
-                 if not(image_name==ref_image):
-                     fr_indices['f_'+image_name+'/f_'+ref_image] = index
-                     index+=1
-         else:
-             for image1 in self.multi_spec.spec_dict: 
-                 for image2 in self.multi_spec.spec_dict:
-                     if not(image1==image2):
-                         fr_indices['f_'+image1+'/f_'+image2] = index
-                         index+=1
-              
-         #Array that will contain the flux ratios for each sample
-         fluxratios_array = np.zeros((n_samples, index))         
-                 
-         for i in range(n_samples):
-
-             kwargs_values_mult_sample = {}
-             feature_fluxes_sample = {}
+        if isinstance(feature, str):    
+            feature = [feature]
+            for i in feature:
+                if isinstance(feature, list):
+                    for j in i:
+                        if (j in self.multi_spec.spec_dict[self.multi_spec.param_handler.ref_image].feature_dict):
+                            raise CustomError('This feature is not in the model.')
+                if not(i in self.multi_spec.spec_dict[self.multi_spec.param_handler.ref_image].feature_dict):
+                    raise CustomError('This feature is not in the model.')
             
-             #sample the non-linear parameters from the MCMC chain
-             array_nonlinear_free_params_sample = samples[subsample[i]]
-             
-             # convert from array to non-linear kwargs
-             kwargs_nonlinear_mult_sample = self.multi_spec.param_handler.array2kwargs_nonlinear(array_nonlinear_free_params_sample)
-             
-             for image_name in self.multi_spec.spec_dict:
-                 #get likelihood mask
-                 mask = self.kwargs_lik['mask_dict'][image_name] if image_name in self.kwargs_lik['mask_dict'] else np.ones_like(
-                     self.multi_spec.spec_dict[image_name].lambda_array) 
-                 
-                 #solve for linear parameters (get MLE + covariance estimate)
-                 lin_params_MLE, lin_params_cov = self.multi_spec.spec_dict[image_name].solve_linear_params(
-                     kwargs_nonlinear=kwargs_nonlinear_mult_sample[image_name],mask_array=mask)
+        num_samples_tot = len(samples[:, 0])
+        subsample = n_burn_add + np.random.choice(a=num_samples_tot-n_burn_add, size=n_samples)
+
+        fr_indices = {}
+        index = 0
+        if ref_image is not None:
+            assert (ref_image in self.multi_spec.spec_dict.keys())
+            for image_name in self.multi_spec.spec_dict: 
+                if not(image_name==ref_image):
+                    fr_indices['f_'+image_name+'/f_'+ref_image] = index
+                    index+=1
+        else:
+            for image1 in self.multi_spec.spec_dict: 
+                for image2 in self.multi_spec.spec_dict:
+                    if not(image1==image2):
+                        fr_indices['f_'+image1+'/f_'+image2] = index
+                        index+=1
+            
+        #Array that will contain the flux ratios for each sample
+
+        fluxratios_array = np.zeros((n_samples, index, len(feature)))    
+
                 
-                 #sample from conditional distribution (linear params knowing non-linear params)
-                 lin_params_sample = np.random.multivariate_normal(lin_params_MLE, lin_params_cov, size=1)[0]
+        for i in range(n_samples):
 
-                 #add sampled linear values to dict of sampled non-linear values (for 1 image)
-                 kwargs_values_samples = self.multi_spec.spec_dict[image_name].lin_param_handler.add_linear_values_to_kwargs(lin_params_sample, 
-                                                                                                     kwargs_nonlinear_mult_sample[image_name])
-                 #add to dictionary with values for all images
-                 kwargs_values_mult_sample[image_name] = kwargs_values_samples
+            kwargs_values_mult_sample = {}
+            feature_fluxes_sample = {}
+        
+            #sample the non-linear parameters from the MCMC chain
+            array_nonlinear_free_params_sample = samples[subsample[i]]
+            
+            # convert from array to non-linear kwargs
+            kwargs_nonlinear_mult_sample = self.multi_spec.param_handler.array2kwargs_nonlinear(array_nonlinear_free_params_sample)
+            
 
-             #calculate the flux ratios for that sample
-             flux_ratios_sample = self.multi_spec.get_flux_ratios_of_feature(kwargs_values_mult_sample, feature, 
-                                                                             ref_image=ref_image, continuum_range=continuum_range)
+            lin_params_MLE, lin_params_cov, x_slices, *_ = self.multi_spec.solve_linear_params(
+                kwargs_nonlinear_mult=kwargs_nonlinear_mult_sample,mask_dict=self.kwargs_lik['mask_dict'])
+            #sample from conditional distribution (linear params knowing non-linear params)
+            lin_params_sample = np.random.multivariate_normal(lin_params_MLE, lin_params_cov, size=1)[0]
+            #add sampled linear values to dict of sampled non-linear values (for 1 image)
+            
+            for image_name in self.multi_spec.spec_dict:
+                kwargs_values_samples = self.multi_spec.spec_dict[image_name].lin_param_handler.add_linear_values_to_kwargs(
+                    lin_params_sample[x_slices[image_name]], kwargs_nonlinear_mult_sample[image_name])
+                #add to dictionary with values for all images
+                kwargs_values_mult_sample[image_name] = kwargs_values_samples
+            #calculate the flux ratios for that sample
+            for ind, j in enumerate(feature):
+                flux_ratios_sample = self.multi_spec.get_flux_ratios_of_feature(kwargs_values_mult_sample, j, 
+                                                                            ref_image=ref_image, continuum_range=continuum_range)
 
-             for fr_name in flux_ratios_sample:
-                 index = fr_indices[fr_name]
-                 fluxratios_array[i][index] = flux_ratios_sample[fr_name]
-         
-         return fluxratios_array, list(fr_indices.keys())   
+                for fr_name in flux_ratios_sample:
+                    index = fr_indices[fr_name]
+                    fluxratios_array[i, index, ind] = flux_ratios_sample[fr_name]
+        
+        #will return a 2d array if feature is not a list
+        return fluxratios_array.squeeze(), list(fr_indices.keys())   
 
 class FittingSequence():
 
@@ -443,13 +383,13 @@ class FittingSequence():
         
         for step_run in self.chain:
             if step_run[0] == 'PSO':
-                plot_chain(step_run[3], self.multi_spec.param_handler.free_nonlinear_param_list)
+                return plot_chain(step_run[3], self.multi_spec.param_handler.free_nonlinear_param_list)
             elif step_run[0] == 'MCMC':
                 mcmc_sampler = MCMCSampler(self.multi_spec, self.kwargs_likelihood)
                 mcmc_sampler.samples_mcmc = step_run[3]
                 mcmc_sampler.logL_chain = step_run[4]
                 mcmc_sampler.n_walkers = step_run[5]
-                mcmc_sampler.plot_behaviour()
+                return mcmc_sampler.plot_behaviour()
             else:
                 print('No convergence plot for step: '+ step_run[0])
 
@@ -461,6 +401,7 @@ class FittingSequence():
             _ = self.multi_spec.simulateSpectra(kwargs_values_best, plot=True, print_res_stats=print_res_stats, norm_residuals=norm_residuals,
                                                 **self.kwargs_likelihood)
         return kwargs_values_best
+        
         
 
 

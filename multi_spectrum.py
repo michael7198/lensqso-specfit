@@ -3,6 +3,8 @@ __author__ = "hpaugnat"
 import numpy as np
 import matplotlib.pyplot as plt
 import copy
+from scipy.linalg import cholesky_banded, cho_solve, solve_triangular
+from scipy.linalg import cho_factor
 
 from spectrum_model import QuasarSpectrum, CustomError
 
@@ -26,13 +28,15 @@ class MultiSpectrum():
         'Template_lines': list of names (only 'FeII_Vis' and 'FeII+MgII_NIR' available for now)
         }.
         
-    *kwargs_fixed: dictionary of the form {'ref_image':  image_name, 
+    *kwargs_fixed: dictionary of the form {'ref_image':  image_name,
+                                            'ignore_image': dict of {'image_name': list of feature}, 
                                             'fixed_params': dictionary of the form {'feature': list of (non-linear) params} }.
-                    If a parameter is in fixed_params, its value will be shared across all images (and only the value for ref_image will be sampled).'''
+                    If a parameter is in fixed_params, its value will be shared across all images (and only the value for ref_image will be sampled).
+                    Images in 'ignore_image' will have their respective features not fit (this is useful for jointly fitting the lens galaxy light)'''
 
         self.spec_dict = {}
         self.lines_relHerm = []            
-        
+
         for doublet in kwargs_model['narrow_doublets']:
             key = doublet[0]+'_narrow_doublet'
             if (key in kwargs_fixed['fixed_params']) and ('relcoeffsHermite' in kwargs_fixed['fixed_params'][key]):
@@ -49,13 +53,18 @@ class MultiSpectrum():
             #if none of the relative amplitude of FeII line families are jointly fit between images, treat them as linear parameters 
     
         for image_name in kwargs_data:
-            self.spec_dict[image_name] = QuasarSpectrum(data=kwargs_data[image_name], kwargs_model=kwargs_model, 
+            model = copy.deepcopy(kwargs_model)
+            if ('ignore_image' in kwargs_fixed) and (image_name in kwargs_fixed['ignore_image']):
+                for i in  kwargs_fixed['ignore_image'][image_name]:
+                    model[i] = []
+            self.spec_dict[image_name] = QuasarSpectrum(data=kwargs_data[image_name], kwargs_model=model, 
                                                         lines_relHerm=self.lines_relHerm, FeII_Vis_linamps = FeII_Vis_linamps)
 
         self.param_handler = ParamHandler(self.spec_dict, **kwargs_fixed)
 
     def set_initial_values(self):
-        '''Updates kwargs_nonlinear_mult in the ParamHandler, using the first number in each prior array as initial values for the spectral features'''
+        '''Updates kwargs_nonlinear_mult in the ParamHandler, using the first number in each prior array as initial values for the spectral features
+        '''
        
         for image_name in self.spec_dict:
             feature_dict = self.spec_dict[image_name].feature_dict
@@ -70,7 +79,7 @@ class MultiSpectrum():
         ref_image = self.param_handler.ref_image
         for feature, fixed_param_list in self.param_handler.fixed_params.items():
             for image_name in self.param_handler.kwargs_nonlinear_mult:
-                if not(image_name==ref_image):
+                if not(image_name==ref_image) and (feature in self.spec_dict[image_name].feature_dict):
                     for param_name in fixed_param_list:
                         if param_name  == 'relcoeffsHermite': #multiple parameter values in an array -> copy all values in that array
                             np.copyto(self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name], 
@@ -78,6 +87,34 @@ class MultiSpectrum():
                         else: #single numerical value
                             self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name] = \
                                 self.param_handler.kwargs_nonlinear_mult[ref_image][feature][param_name]
+
+    def update_initial_values(self, kwargs):
+        for image_name in kwargs:
+            for feature in kwargs[image_name]:
+                for param_name in kwargs[image_name][feature]:
+                    if param_name in self.param_handler.kwargs_nonlinear_mult[image_name][feature] and (feature in self.spec_dict[image_name].feature_dict):
+                        if param_name != 'relcoeffsHermite':
+                            self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name] = \
+                                kwargs[image_name][feature][param_name]
+                        else:
+                            for ind, i in enumerate(kwargs[image_name][feature][param_name]): #this will fail if reducing order
+                                self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name][ind] = i
+
+
+        #ref_image = self.param_handler.ref_image
+        #i dont think I need to update the fixed params, if theyre fixed. but I guess if im un-fixing them...
+        # for feature, fixed_param_list in self.param_handler.fixed_params.items():
+        #     for image_name in self.param_handler.kwargs_nonlinear_mult:
+        #         if not(image_name==ref_image):
+        #             for param_name in fixed_param_list:
+        #                 if param_name  == 'relcoeffsHermite': #multiple parameter values in an array -> copy all values in that array
+        #                     np.copyto(self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name], 
+        #                               self.param_handler.kwargs_nonlinear_mult[ref_image][feature][param_name])
+        #                 else: #single numerical value
+        #                     self.param_handler.kwargs_nonlinear_mult[image_name][feature][param_name] = \
+        #                         self.param_handler.kwargs_nonlinear_mult[ref_image][feature][param_name]
+
+
 
     def get_priors(self, feature, images='all'):
         '''Returns the priors on the parameters describing the spectral feature *feature*.
@@ -136,29 +173,49 @@ class MultiSpectrum():
             for image_name in self.spec_dict: 
                 if continuum_range is None: #will set the same continuum range for all images, for a direct comparison
                     continuum_range = (self.spec_dict[image_name].lambda_array[0], self.spec_dict[image_name].lambda_array[-1]) 
-                fluxes[image_name] = self.spec_dict[image_name].get_flux_of_feature(kwargs_values_mult[image_name], feature, continuum_range)
+                if (feature in self.spec_dict[image_name].feature_dict):
+                    fluxes[image_name] = self.spec_dict[image_name].get_flux_of_feature(kwargs_values_mult[image_name], feature, continuum_range)
+                else:
+                    fluxes[image_name] = None
+                #fluxes[image_name] = self.spec_dict[image_name].get_flux_of_feature(kwargs_values_mult[image_name], feature, continuum_range)
+
             return fluxes
 
     def get_flux_ratios_of_feature(self, kwargs_values_mult, feature, ref_image=None, continuum_range=None):
         '''For each image, returns the flux ratios relative to *ref_image* for an individual feature (except templates).
         If ref_image is None, return all the possible flux ratios.'''
 
-        if feature.endswith('_template'):
-            raise CustomError('The total flux in template lines depends on the wavelength range ! If all images have the same shape parameters, you can simply take the ratio of amplitude scalings.')
-        
-        fluxes = self.get_fluxes_of_feature(kwargs_values_mult, feature, continuum_range)
+        if isinstance(feature, str):
+            feature = [feature]
+
+
+        for i in feature:
+            if i.endswith('_template'):
+                raise CustomError('The total flux in template lines depends on the wavelength range ! If all images have the same shape parameters, you can simply take the ratio of amplitude scalings.')
+
         flux_ratios = {}
+
+
+
+        fluxes = self.get_fluxes_of_feature(kwargs_values_mult, feature[0], continuum_range)
+        if len(feature) > 1:
+            for i in feature[1:]:
+                for j in fluxes.keys():
+                    add_fluxes = self.get_fluxes_of_feature(kwargs_values_mult, i, continuum_range)
+                    if add_fluxes is not None:
+                        fluxes[j] += add_fluxes[j]
+
         if ref_image is not None:
             assert (ref_image in self.spec_dict.keys())
             for image_name in self.spec_dict: 
-                if not(image_name==ref_image):
+                if not(image_name==ref_image) and (fluxes[image_name] is not None):
                     flux_ratios['f_'+image_name+'/f_'+ref_image] = fluxes[image_name]/fluxes[ref_image]
         else:
             for image1 in self.spec_dict: 
                 for image2 in self.spec_dict:
-                    if not(image1==image2):
+                    if not(image1==image2)  and (fluxes[image1] is not None) and (fluxes[image2] is not None):
                         flux_ratios['f_'+image1+'/f_'+image2] = fluxes[image1]/fluxes[image2]
-            
+                
         return flux_ratios
         
 
@@ -183,7 +240,11 @@ class MultiSpectrum():
             #fig, axes = plt.subplots(2*N_img, 1, figsize= (10, 7*N_img), height_ratios=[5,2]*N_img)
             axes_nested = []
             fig, axes = plt.subplots(N_img, 1, layout='constrained', figsize= (10, 7*N_img))
+            if not isinstance(axes, np.ndarray):
+                axes = np.array([axes])
             gridspec = axes[0].get_subplotspec().get_gridspec()
+
+
             for i in range(N_img):
                 axes[i].remove()
                 subfig = fig.add_subfigure(gridspec[i])
@@ -250,6 +311,30 @@ class MultiSpectrum():
 
         return log_lik, kwargs_values
 
+    def solve_linear_params(self, kwargs_nonlinear_mult, mask_dict={}):
+        #solves linear parameters for all four images and assembles them into one large array.
+        #essentially just here so the method from the correlated spectrum or the uncorrelated one can be
+        #called without type checking
+        x_slices, n_lin = {}, 0
+        for image_name in self.spec_dict:
+            mtsize = self.spec_dict[image_name].lin_param_handler.nb_free_params
+            x_slices[im] = slice(n_lin, n_lin + mtsize)
+            n_lin += mtsize       
+        X_hat = np.zeros(shape = n_lin) 
+        Sigma_X = np.zeros(shape=((n_lin),(n_lin)))
+        for image_name in self.spec_dict:
+            #get likelihood mask
+            mask = self.kwargs_lik['mask_dict'][image_name] if image_name in self.kwargs_lik['mask_dict'] else np.ones_like(
+                self.spec_dict[image_name].lambda_array) 
+    
+            #solve for linear parameters (get MLE + covariance estimate)
+            X_hat[x_slices[image_name]], Sigma_X[x_slices[image_name],x_slices_image_name] = self.multi_spec.spec_dict[image_name].solve_linear_params(
+                kwargs_nonlinear=kwargs_nonlinear_mult[image_name],mask_array=mask)
+
+        return X_hat, Sigma_X, x_slices
+            
+
+
     def log_likelihood_from_array(self, array_values_mult, update=True, **kwargs):
         '''Same as log_likelihood_from_kwargs (in particular, accepts the same kwargs) but instead of a dictionary (kwargs_nonlinear_mult), the main input is an array of free non-linear parameter values *array_values_mult* (needs to be sorted according to the order in the ParamHandler). 
         Updates the values in the ParamHandler if *update* is True.'''
@@ -260,16 +345,135 @@ class MultiSpectrum():
             kwargs_nonlinear_mult = self.param_handler.array2kwargs_nonlinear(value_array=array_values_mult)
             return self.log_likelihood_from_kwargs(kwargs_nonlinear_mult=kwargs_nonlinear_mult, **kwargs)
 
+
+class CorrelatedMultiSpectrum(MultiSpectrum):
+    
+    def __init__(self, kwargs_data, kwargs_model, kwargs_fixed, cov_blocks, image_order=None):
+        """
+        *cov_blocks: array (n_lam, n_img, n_img). cov_blocks[j] is the covariance between the images' fluxes
+                     at wavelength j, with images in the order *image_order* (default: order of kwargs_data).
+                     Its diagonal should normally equal flux_err**2.
+        All images must share the same wavelength grid (true for spectra extracted from one IFS cube).
+        """
+        MultiSpectrum.__init__(self, kwargs_data, kwargs_model, kwargs_fixed)
+        self.image_order = list(image_order) if image_order is not None else list(kwargs_data.keys())
+        lam0 = self.spec_dict[self.image_order[0]].lambda_array
+        for im in self.image_order:
+            assert np.array_equal(self.spec_dict[im].lambda_array, lam0), \
+                'CorrelatedMultiSpectrum needs all images on the same wavelength grid'
+        self.n_img, self.n_lam = len(self.image_order), len(lam0)
+        self.n_pix = [self.n_lam] * self.n_img
+        self.offsets = np.arange(self.n_img + 1) * self.n_lam
+        self.C_blocks = np.asarray(cov_blocks, dtype=float)
+        assert self.C_blocks.shape == (self.n_lam, self.n_img, self.n_img)
+        # image-ordered index for each interleaved position: perm[n_img*j + i] = i*n_lam + j
+        self.perm = (np.arange(self.n_img)[None, :] * self.n_lam + np.arange(self.n_lam)[:, None]).ravel()
+        self._chol_cache = {}
+
+    def _full_mask(self, mask_dict):
+        return np.concatenate([
+            (mask_dict[im] if im in mask_dict else np.ones(self.n_pix[i])) > 0
+            for i, im in enumerate(self.image_order)])
+
+
+    def _masked_cholesky(self, mask_dict):
+        """Per-wavelength inverse Cholesky factors with masked pixels decoupled (cached per mask).
+        Returns (keep, Linv, logdet_2piC, d_w), where *keep* is the (interleaved) boolean mask."""
+        keep_img = self._full_mask(mask_dict)                  # image order
+        key = keep_img.tobytes()
+        if key not in self._chol_cache:
+            keep = keep_img[self.perm].reshape(self.n_lam, self.n_img)   # (n_lam, n_img)
+            C = self.C_blocks.copy()
+            drop = ~keep
+            C[drop[:, :, None] | drop[:, None, :]] = 0.0       # zero masked rows and columns
+            jj, ii = np.nonzero(drop)
+            C[jj, ii, ii] = 1.0                                # decoupled unit variance
+            Lb = np.linalg.cholesky(C)
+            Linv = np.linalg.inv(Lb)                           # (n_lam, n_img, n_img)
+            logdet_C = 2 * np.sum(np.log(np.diagonal(Lb, axis1=1, axis2=2)))   # masked pixels add log 1 = 0
+            logdet_2piC = logdet_C + keep.sum() * np.log(2 * np.pi)
+            d = np.concatenate([self.spec_dict[im].flux_array for im in self.image_order])[self.perm]
+            d = d * keep.ravel()
+            d_w = (Linv @ d.reshape(self.n_lam, self.n_img, 1)).reshape(-1)
+            self._chol_cache[key] = (keep, Linv, logdet_2piC, d_w)
+        return self._chol_cache[key]
+
+    def _joint_response(self, kwargs_nonlinear_mult, mask_dict):
+        """Full-length (all pixels) block-diagonal M in image order, masked rows zeroed, then interleaved."""
+        x_slices, n_lin, blocks = {}, 0, []
+        for im in self.image_order:
+            M_T = np.asarray(self.spec_dict[im].make_transposed_response_matrix(kwargs_nonlinear_mult[im]))
+            blocks.append(M_T.T)                               # (n_lam, m_im)
+            x_slices[im] = slice(n_lin, n_lin + M_T.shape[0])
+            n_lin += M_T.shape[0]
+        M = np.zeros((self.n_img * self.n_lam, n_lin))
+        for i, (im, b) in enumerate(zip(self.image_order, blocks)):
+            M[i * self.n_lam:(i + 1) * self.n_lam, x_slices[im]] = b
+        keep_img = self._full_mask(mask_dict)
+        M[~keep_img] = 0.0
+        return M[self.perm], x_slices
+
+    def solve_linear_params(self, kwargs_nonlinear_mult, mask_dict={}):
+        #jointly solve linear params
+        _, Linv, _, d_w = self._masked_cholesky(mask_dict)
+        M, x_slices = self._joint_response(kwargs_nonlinear_mult, mask_dict)
+        m = M.shape[1]
+        M_w = (Linv @ M.reshape(self.n_lam, self.n_img, m)).reshape(-1, m)
+        F = M_w.T @ M_w   
+                                     # = M^T C^-1 M
+        #cF = cholesky_banded(F)
+        cF = cho_factor(F)
+        X_hat = cho_solve(cF, M_w.T @ d_w)
+        Sigma_X = cho_solve(cF, np.eye(len(F)))
+        r_w = d_w - M_w @ X_hat
+        logdet_F = 2 * np.sum(np.log(np.diag(cF[0])))
+        return X_hat, Sigma_X, x_slices, r_w @ r_w, logdet_F
+        #array of linear values, covarianes of linear values, dict of slices for each component,
+        #chi^2, log determinant of that matrix
+
+        
+    def log_likelihood_from_kwargs(self, kwargs_nonlinear_mult=None, mask_dict={}, tol_positive=-1e-3,
+                                   tol_positive_dict={}, check_bounds=True, verbose=False):
+        if check_bounds and not self.check_bounds(kwargs_nonlinear_mult=kwargs_nonlinear_mult, verbose=verbose):
+            return -np.inf, None
+        if kwargs_nonlinear_mult is None:
+            kwargs_nonlinear_mult = self.param_handler.kwargs_nonlinear_mult
+
+        X_hat, Sigma_X, x_slices, chi2, logdet_F = self.solve_linear_params(kwargs_nonlinear_mult, mask_dict)
+        _, _, logdet_2piC, _ = self._masked_cholesky(mask_dict)
+
+        kwargs_values = {}
+        for i, im in enumerate(self.image_order):
+            spec = self.spec_dict[im]
+            kw = spec.lin_param_handler.add_linear_values_to_kwargs(
+                lin_values_array=X_hat[x_slices[im]], kwargs_nonlinear=kwargs_nonlinear_mult[im])
+            mask = mask_dict[im] if im in mask_dict else np.ones(self.n_pix[i])
+            tol = tol_positive_dict.get(im, tol_positive)
+            _, ok = spec.simulateSpectrum(kw, mask_array=mask, tol_positive=tol)
+            if not ok:
+                return -np.inf, None
+            kwargs_values[im] = kw
+
+        n_lin = len(X_hat)
+        # ln det(2 pi Sigma_X) = n_lin ln 2pi - ln det F
+        log_lik = -0.5 * chi2 + 0.5 * (n_lin * np.log(2 * np.pi) - logdet_F) - 0.5 * logdet_2piC
+        return log_lik, kwargs_values
+
+
 class ParamHandler():
     '''Class to facilitate the handling of linear parameters in MultiSpectrum: 
-transformation of arrays of free non-linear parameters (used when sampling) to kwargs dictionaries with all non-linear parameters (used to simulate spectra), and vice-versa. Takes into account the non-linear parameters that are fixed to another parameter's value (specified in kwargs_fixed for MultiSpectrum).'''
+transformation of arrays of free non-linear parameters (used when sampling) to kwargs dictionaries
+ with all non-linear parameters (used to simulate spectra), and vice-versa. Takes into account the
+  non-linear parameters that are fixed to another parameter's value (specified in kwargs_fixed for MultiSpectrum).'''
 
-    def __init__(self, spec_dict, ref_image, fixed_params):
+    def __init__(self, spec_dict, ref_image, fixed_params, ignore_image):
         self.free_nonlinear_param_list = []
         self.kwargs_nonlinear_mult = {}
         self.fixed_params = fixed_params
         self.fixedc1c2_in_GH = [] #list of features where c1=c2=0 will be fixed in the Gauss-Hermite series
         self.ref_image = ref_image
+        self.ignore_image = ignore_image
+        self.spec_dict = spec_dict
 
         ### Check if all the parameters that are asked to be fixed in kwargs_fixed are non-linear parameters in the correspoding class, print a warning if not
         for feature in fixed_params:
@@ -288,6 +492,7 @@ transformation of arrays of free non-linear parameters (used when sampling) to k
                 kwargs_nonlinear[feature] = {}
                 for param_name in spec_dict[image_name].feature_dict[feature].nonlinear_params:
                     is_fixed = (not(image_name==ref_image) and (feature in fixed_params) and (param_name in fixed_params[feature]))
+
                     if param_name=='relcoeffsHermite': # coefficients of Hermite series for Gauss-Hermite function representation: array of parameters, sorted from lowest to highest order, excluding order 0 when treated as non-linear parameters (relative to order 0), and excluding orders 1 and 2 if specified.
                         fixc1c2 = spec_dict[image_name].feature_dict[feature].fix_c1c2_to_zero
                         if fixc1c2:
@@ -313,18 +518,19 @@ transformation of arrays of free non-linear parameters (used when sampling) to k
         
         for i in range(len(self.free_nonlinear_param_list)):
             feature, param_name, image_name = self.free_nonlinear_param_list[i].rsplit('_', 2) #free parameters should not be fixed to another
-            if param_name.startswith('relcoeffsHermite'): # coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
-                coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
-                fixc1c2 = (feature in self.fixedc1c2_in_GH)
-                self.kwargs_nonlinear_mult[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2] = value_array[i]
-            else:
-                self.kwargs_nonlinear_mult[image_name][feature][param_name] = value_array[i]
+            if (feature in self.spec_dict[image_name].feature_dict):
+                if param_name.startswith('relcoeffsHermite'): # coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
+                    coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
+                    fixc1c2 = (feature in self.fixedc1c2_in_GH)
+                    self.kwargs_nonlinear_mult[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2] = value_array[i]
+                else:
+                    self.kwargs_nonlinear_mult[image_name][feature][param_name] = value_array[i]
 
         #update the parameters that are fixed to one another
         ref_image = self.ref_image
         for feature, fixed_param_list in self.fixed_params.items():
             for image_name in self.kwargs_nonlinear_mult:
-                if not(image_name==ref_image):
+                if not(image_name==ref_image) and (feature in self.spec_dict[image_name].feature_dict):
                     for param_name in fixed_param_list:
                         if param_name == 'relcoeffsHermite': #multiple parameter values in an array -> copy all values in that array
                             np.copyto(self.kwargs_nonlinear_mult[image_name][feature][param_name], self.kwargs_nonlinear_mult[ref_image][feature][param_name])
@@ -340,18 +546,19 @@ transformation of arrays of free non-linear parameters (used when sampling) to k
         
         for i in range(len(self.free_nonlinear_param_list)):
             feature, param_name, image_name = self.free_nonlinear_param_list[i].rsplit('_', 2) #free parameters should not be fixed to another
-            if param_name.startswith('relcoeffsHermite'): #(relative) coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
-                coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
-                fixc1c2 = (feature in self.fixedc1c2_in_GH)
-                kwargs_nonlinear_mult_new[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2] = value_array[i]
-            else:
-                kwargs_nonlinear_mult_new[image_name][feature][param_name] = value_array[i]
+            if (feature in self.spec_dict[image_name].feature_dict):
+                if param_name.startswith('relcoeffsHermite'): #(relative) coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
+                    coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
+                    fixc1c2 = (feature in self.fixedc1c2_in_GH)
+                    kwargs_nonlinear_mult_new[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2] = value_array[i]
+                else:
+                    kwargs_nonlinear_mult_new[image_name][feature][param_name] = value_array[i]
 
         #update the parameters that are fixed to one another
         ref_image = self.ref_image
         for feature, fixed_param_list in self.fixed_params.items():
             for image_name in kwargs_nonlinear_mult_new:
-                if not(image_name==ref_image):
+                if not(image_name==ref_image) and (feature in self.spec_dict[image_name].feature_dict):
                     for param_name in fixed_param_list:
                         if param_name == 'relcoeffsHermite': #multiple parameter values in an array -> copy all values in that array
                             np.copyto(kwargs_nonlinear_mult_new[image_name][feature][param_name], kwargs_nonlinear_mult_new[ref_image][feature][param_name])
@@ -368,12 +575,13 @@ transformation of arrays of free non-linear parameters (used when sampling) to k
         array_values = np.zeros(n_params)
         for i in range(n_params):
             feature, param_name, image_name = self.free_nonlinear_param_list[i].rsplit('_', 2)
-            if param_name.startswith('relcoeffsHermite'): #(relative) coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
-                coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
-                fixc1c2 = (feature in self.fixedc1c2_in_GH)
-                array_values[i] = kwargs_nonlinear_mult[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2]
-            else: #single numerical value (NB: polynomial coeffs are necessarily linear so cannot be fixed)
-                array_values[i] = kwargs_nonlinear_mult[image_name][feature][param_name]
+            if (feature in self.spec_dict[image_name].feature_dict):
+                if param_name.startswith('relcoeffsHermite'): #(relative) coefficients of Hermite series sorted from lowest to highest order, excluding order 0 (when treated as non-linear parameters), and excluding orders 1 and 2 if specified.
+                    coeff_nb = int(param_name.removeprefix('relcoeffsHermite'))
+                    fixc1c2 = (feature in self.fixedc1c2_in_GH)
+                    array_values[i] = kwargs_nonlinear_mult[image_name][feature]['relcoeffsHermite'][coeff_nb-1-2*fixc1c2]
+                else: #single numerical value (NB: polynomial coeffs are necessarily linear so cannot be fixed)
+                    array_values[i] = kwargs_nonlinear_mult[image_name][feature][param_name]
 
         return array_values
 

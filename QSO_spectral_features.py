@@ -16,6 +16,7 @@ c = 3e5 #speed of light in km/s
 QSO_narrow_doublets = {'NeV': [(3346.79, 3426.85), 2.73], # Cleri et al. (2023), line-intensity ratio
                        'NeIII': [(3869.86, 3968.59), 1/3.32], # Iwamuro et al. (2003), line-intensity ratio
                        'OIII': [(4960.30, 5008.24), 2.98], # Storey & Zeippen (2000), line-intensity ratio
+                       'OIII_2': [(4960.30, 5008.24), 2.98], # Storey & Zeippen (2000), line-intensity ratio
                        'OI': [(6302.05, 6365.54), 1/3], # # Storey & Zeippen (2000) / Sharpee & Slanger (2006) / Izotov & Thuan (2007) / Revalski et al. (2024), line-intensity ratio
                        'NII': [(6549.86, 6585.27), 1/2.96], #Galavis et al. (1997) / Dojčinović et al. (2023) / Revalski et al. (2024)
                        'SII': [(6718.29, 6732.68), 1/1.2], 
@@ -155,10 +156,13 @@ class GaussHermiteLine(SpectrumComponent):
         self.normcoeffs = np.array([1/np.sqrt(2**i *factorial(i)*np.sqrt(np.pi)) for i in range(degree+1)]) 
             #normalization coefficients to have the Hermite-Gaussian functions form an orthonormal basis
         
-        if broad: #initialize like a broad line (1000 km/s <~ Doppler FHWM <~ 10000 km/s)
+        if broad: #initialize like a broad line (1000 km/s <~ Doppler FHWM <~ 10000 km/s
+            #if vbroad:
+            #    self.priors['width'] = np.array([3000, 1000, 1000, 10000]) * lambda_rest/c /(2*np.sqrt(2*np.log(2))) 
+
             self.priors['width'] = np.array([3000, 1000, 1000, 10000]) * lambda_rest/c /(2*np.sqrt(2*np.log(2))) 
         else:
-            #initialize like a narrow line (100 km/s <~ Doppler FHWM <~ 1000 km/s)
+            #initialize like a narrow line (100 kmx/s <~ Doppler FHWM <~ 1000 km/s)
             self.priors['width'] = np.array([400, 100, 100, 1000]) * lambda_rest/c /(2*np.sqrt(2*np.log(2))) 
 
     def make_flux(self, lamRest, dlam, width, coeffsHermite):

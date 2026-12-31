@@ -253,12 +253,12 @@ class QuasarSpectrum():
         *log_lik: the log-likelihood value
         *kwargs_values: a dictionary with all the parameter values (linear AND non-linear)
         '''
-        
+
         if mask_array is None:
             mask_array = np.ones_like(self.lambda_array)
         else:
             assert (mask_array.shape == self.lambda_array.shape)
-        
+
         if check_bounds:
             if not(self.check_bounds(kwargs_nonlinear=kwargs_nonlinear, verbose=verbose)): #if one parameter is outside of the bounds
                 return -np.inf, None
@@ -270,9 +270,10 @@ class QuasarSpectrum():
         if not(check_positive): #if one of the spectral components has negative flux somewhere in the wavelength range
             return -np.inf, kwargs_values
 
+
         #log-likelihood after marginalizing over the linear parameters
-        log_lik = np.sum(-(sim_spec - self.flux_array)**2/self.flux_err_array**2 * mask_array) + ( 
-            len(X_opt)/2 *np.log(2*np.pi) + 1/2 * np.log(np.linalg.det(Sigma_X)) )
+        log_lik = 0.5*np.sum(-(sim_spec - self.flux_array)**2/self.flux_err_array**2 * mask_array) + ( 
+            len(X_opt)/2 *np.log(2*np.pi) + 1/2 * np.linalg.slogdet(Sigma_X)[1]) #loglik should always be positive
         return log_lik, kwargs_values
 
                 
